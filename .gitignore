@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.vbs
+*.log
+_clean/
+_skip.txt
+.venv/

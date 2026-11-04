@@ -1,0 +1,169 @@
+"""命令行入口。
+
+    python run.py scan   --root <图纸目录> --workdir <工作目录>
+    python run.py run    --root <图纸目录> --workdir <工作目录>
+    python run.py repair --root <图纸目录> --workdir <工作目录>
+    python run.py verify --root <图纸目录> --workdir <工作目录> [--depth]
+    python run.py all    --root <图纸目录> --workdir <工作目录>
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+from . import repair, runner, vbsgen, verify
+from .config import DEFAULT_SW_EXE, DEFAULT_TEMPLATE, THICKNESS_PATTERN, Config
+from .scan import load_skip_list, pending, scan
+
+
+def build_config(args) -> Config:
+    return Config(
+        root=args.root,
+        workdir=args.workdir,
+        template=args.template or DEFAULT_TEMPLATE,
+        sw_exe=args.sw_exe or DEFAULT_SW_EXE,
+        pattern=args.pattern or THICKNESS_PATTERN,
+    )
+
+
+def cmd_scan(cfg: Config, args) -> int:
+    jobs, unmarked, ambiguous = scan(cfg.root, cfg.pattern)
+    todo = pending(jobs, set())
+    print("DXF 总数（带标记）: %d" % len(jobs))
+    print("待处理: %d    已完成: %d" % (len(todo), len(jobs) - len(todo)))
+    if unmarked:
+        print("无厚度标记（跳过）: %d" % len(unmarked))
+        for p in unmarked:
+            print("  " + os.path.relpath(p, cfg.root))
+    if ambiguous:
+        print("厚度歧义（需人工确认）: %d" % len(ambiguous))
+        for p, vals in ambiguous:
+            print("  %s -> %s" % (os.path.relpath(p, cfg.root), vals))
+
+    from collections import Counter
+    dist = Counter(j["thickness"] for j in jobs)
+    print("厚度分布: " + "  ".join("%dmm=%d" % (t, n) for t, n in sorted(dist.items())))
+    return 0
+
+
+def cmd_run(cfg: Config, args) -> int:
+    jobs, _, _ = scan(cfg.root, cfg.pattern)
+    skip = load_skip_list(cfg.skip_file)
+    todo = pending(jobs, skip)
+    if args.only_dir:
+        only = os.path.abspath(args.only_dir)
+        todo = [j for j in todo if j["dxf"].startswith(only)]
+    if args.limit:
+        todo = todo[: args.limit]
+    if not todo:
+        print("没有待处理任务（全部已生成或被跳过）")
+        return 0
+
+    print("本次任务: %d 件" % len(todo))
+    summary = runner.supervise(cfg, todo, stall_seconds=args.stall)
+    print("结果: ok=%(ok)d 拉伸失败=%(extrude_failed)d 跳过=%(skipped)d 完成=%(done)s"
+          % summary)
+    return 0 if summary["done"] else 1
+
+
+def cmd_repair(cfg: Config, args) -> int:
+    jobs, _, _ = scan(cfg.root, cfg.pattern)
+    missing = [j for j in jobs if not os.path.exists(j["out"])]
+    if not missing:
+        print("没有缺失的零件")
+        return 0
+
+    print("缺失 %d 件，开始重构轮廓" % len(missing))
+    fix_jobs = repair.repair_missing(cfg, missing)
+    if not fix_jobs:
+        print("没有可修复的轮廓")
+        return 1
+
+    if not runner.sw_running():
+        runner.start_sw(cfg)
+
+    print("对 %d 件执行重建" % len(fix_jobs))
+    vbs = vbsgen.write_fix(cfg, fix_jobs)
+    print(runner.run_vbs(vbs))
+
+    still = [j for j in fix_jobs if not os.path.exists(j["out"])]
+    print("修复后仍缺失: %d" % len(still))
+    for j in still:
+        print("  " + j["rel"])
+    return 0 if not still else 1
+
+
+def cmd_verify(cfg: Config, args) -> int:
+    result = verify.coverage(cfg.root, cfg.pattern)
+    verify.print_coverage(result, cfg.root)
+
+    if args.depth and result["generated"]:
+        jobs, _, _ = scan(cfg.root, cfg.pattern)
+        if not runner.sw_running():
+            runner.start_sw(cfg)
+        data = verify.depth_check(cfg, jobs)
+        print("-" * 62)
+        print("抽样深度校验:")
+        bad = 0
+        for thick, info in sorted(data.items()):
+            ok = abs(info["depth_m"] - info["expect_m"]) < 1e-6
+            if not ok:
+                bad += 1
+            print("  %2dmm -> %.4f m  %s" % (thick, info["depth_m"], "OK" if ok else "不符"))
+        if not data:
+            print("  未取到深度数据，请确认 SolidWorks 可正常打开零件")
+        return 0 if not result["missing"] and not bad else 1
+
+    return 0 if not result["missing"] else 1
+
+
+def cmd_all(cfg: Config, args) -> int:
+    rc = cmd_run(cfg, args)
+    if rc != 0:
+        cmd_repair(cfg, args)
+    return cmd_verify(cfg, args)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="swdxf", description="批量把 DXF 拉伸成 SolidWorks 零件")
+    parser.add_argument("--root", required=True, help="DXF 所在目录（会递归扫描）")
+    parser.add_argument("--workdir", required=True, help="存放脚本、日志、临时清理文件的目录")
+    parser.add_argument("--template", default=None, help="零件模板 prtdot 路径")
+    parser.add_argument("--sw-exe", default=None, help="SLDWORKS.exe 路径")
+    parser.add_argument("--pattern", default=None, help="厚度识别正则")
+
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_scan = sub.add_parser("scan", help="只扫描，不建模")
+    p_scan.set_defaults(func=cmd_scan)
+
+    p_run = sub.add_parser("run", help="批量建模（带崩溃自愈）")
+    p_run.add_argument("--only-dir", default=None, help="只处理指定子目录")
+    p_run.add_argument("--limit", type=int, default=0, help="只处理前 N 件，用于试跑")
+    p_run.add_argument("--stall", type=int, default=100, help="多少秒无日志判定为卡死")
+    p_run.set_defaults(func=cmd_run)
+
+    p_fix = sub.add_parser("repair", help="重构无法成面的轮廓并补建")
+    p_fix.add_argument("--stall", type=int, default=100)
+    p_fix.set_defaults(func=cmd_repair)
+
+    p_verify = sub.add_parser("verify", help="按目录核对覆盖率")
+    p_verify.add_argument("--depth", action="store_true", help="同时抽样校验拉伸深度")
+    p_verify.set_defaults(func=cmd_verify)
+
+    p_all = sub.add_parser("all", help="run -> repair -> verify 一条龙")
+    p_all.add_argument("--only-dir", default=None)
+    p_all.add_argument("--limit", type=int, default=0)
+    p_all.add_argument("--stall", type=int, default=100)
+    p_all.add_argument("--depth", action="store_true")
+    p_all.set_defaults(func=cmd_all)
+
+    args = parser.parse_args(argv)
+    cfg = build_config(args)
+    return args.func(cfg, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
