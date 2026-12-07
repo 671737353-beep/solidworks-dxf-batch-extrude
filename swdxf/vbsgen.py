@@ -171,8 +171,10 @@ def _escape(path: str) -> str:
     return path
 
 
-def _job_line(index: int, payload: str) -> str:
-    return 'jobs(%d) = "%s"' % (index, _escape(payload))
+def _job_line(index: int, dxf: str, thickness, out: str) -> str:
+    """一行 = dxf|厚度|输出路径；每个字段单独校验后再用竖线拼接。"""
+    payload = "|".join((_escape(dxf), str(thickness), _escape(out)))
+    return 'jobs(%d) = "%s"' % (index, payload)
 
 
 def _write(path: str, lines: List[str]) -> None:
@@ -189,7 +191,7 @@ def write_batch(cfg: Config, jobs: Iterable[Dict]) -> str:
     lines += PROCESS_ONE
     lines.append("Dim jobs(%d)" % max(len(items) - 1, 0))
     for i, job in enumerate(items):
-        lines.append(_job_line(i, "%s|%d|%s" % (job["dxf"], job["thickness"], job["out"])))
+        lines.append(_job_line(i, job["dxf"], job["thickness"], job["out"]))
     lines.append("")
     lines += _APP_INIT
     lines += [
@@ -225,7 +227,7 @@ def write_fix(cfg: Config, jobs: Iterable[Dict]) -> str:
               for l in PROCESS_ONE]
     lines.append("Dim jobs(%d)" % max(len(items) - 1, 0))
     for i, job in enumerate(items):
-        lines.append(_job_line(i, "%s|%d|%s" % (job["dxf"], job["thickness"], job["out"])))
+        lines.append(_job_line(i, job["dxf"], job["thickness"], job["out"]))
     lines.append("")
     lines += _APP_INIT
     lines += [
