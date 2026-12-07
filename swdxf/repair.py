@@ -19,7 +19,7 @@ import os
 from typing import Dict, Iterable, List, Sequence, Tuple
 
 import ezdxf
-from shapely.geometry import MultiLineString
+from shapely.geometry import MultiLineString, Polygon
 from shapely.ops import polygonize, unary_union
 
 from .config import Config
@@ -90,35 +90,99 @@ def _discretize(entity, sink: List[List[Tuple[float, float]]]) -> None:
         print("    跳过实体 %s: %s" % (kind, exc))
 
 
-def clean_to_file(src: str, dst: str) -> int:
-    """把 src 的线网重构成闭合轮廓写入 dst，返回写入的面数。"""
+def _ring_key(coords) -> Tuple:
+    return tuple((round(x, 2), round(y, 2)) for x, y in coords)
+
+
+def _face_key(face) -> Tuple:
+    return (_ring_key(face.exterior.coords),
+            tuple(sorted(_ring_key(r.coords) for r in face.interiors)))
+
+
+def _dedupe(faces: Sequence) -> List:
+    """同一块板被重复画很多遍时，会出现多个完全重合的面，先按坐标去重。"""
+    best: Dict[Tuple, object] = {}
+    for face in faces:
+        key = _face_key(face)
+        if key not in best or face.area > best[key].area:
+            best[key] = face
+    return list(best.values())
+
+
+def _polygons(geo) -> List:
+    if geo is None:
+        return []
+    if geo.geom_type == "Polygon":
+        return [geo]
+    return [g for g in getattr(geo, "geoms", []) if g.geom_type == "Polygon"]
+
+
+def assemble(faces: Sequence):
+    """把 polygonize 得到的面装配成最终实体。
+
+    关键：孔是"被外轮廓包含的面"，必须做差集而不是并集。
+    早期版本对所有面做 unary_union，等于把孔里的那个面又并回去，
+    结果孔全被填平——板类零件最容易踩这个坑。
+    偶数层 = 实体，奇数层 = 孔，再往里一层（孔中岛）又是实体。
+    """
+    faces = [f for f in faces if f.area >= MIN_AREA]
+    if not faces:
+        return None
+
+    order = sorted(_dedupe(faces), key=lambda f: f.area, reverse=True)
+    # 判包含必须只看外环，否则"带孔的外轮廓"会把自己的孔排除在外，孔里那个面就被判成实体
+    shells = [Polygon(face.exterior.coords) for face in order]
+    depth: Dict[int, int] = {}
+    for i, face in enumerate(order):
+        parent = None
+        point = face.representative_point()
+        for j in range(i):                      # 面积递减，最后一个命中的就是最小包围面
+            if shells[j].contains(point):
+                parent = j
+        depth[i] = 0 if parent is None else depth[parent] + 1
+
+    solids = [order[i] for i in depth if depth[i] % 2 == 0]
+    holes = [order[i] for i in depth if depth[i] % 2 == 1]
+    if not solids:
+        return None
+
+    geo = unary_union(solids)
+    if holes:
+        geo = geo.difference(unary_union(holes))
+    return geo
+
+
+def analyze(src: str) -> Dict:
+    """读 DXF，返回装配后的实体、面积（mm²）、孔数与面数。"""
     doc = ezdxf.readfile(src)
     segs: List[Sequence[Tuple[float, float]]] = []
     for entity in doc.modelspace():
         _discretize(entity, segs)
-
     if not segs:
-        return 0
+        return {"geo": None, "area_mm2": 0.0, "holes": 0, "faces": 0}
 
-    merged = unary_union(MultiLineString(segs))
-    faces_raw = list(polygonize(merged))
-    if not faces_raw:
-        return 0
+    geo = assemble(list(polygonize(unary_union(MultiLineString(segs)))))
+    polys = _polygons(geo)
+    return {
+        "geo": geo,
+        "area_mm2": sum(p.area for p in polys),
+        "holes": sum(len(p.interiors) for p in polys),
+        "faces": len(polys),
+    }
 
-    # 关键：合并相邻面，消除共享边
-    geo = unary_union(faces_raw)
-    if geo.geom_type == "Polygon":
-        faces = [geo]
-    elif geo.geom_type == "MultiPolygon":
-        faces = list(geo.geoms)
-    else:
-        faces = [g for g in getattr(geo, "geoms", []) if g.geom_type == "Polygon"]
+
+def clean_to_file(src: str, dst: str) -> int:
+    """把 src 的线网重构成闭合轮廓写入 dst，返回写入的面数（含孔）。"""
+    info = analyze(src)
+    geo = info["geo"]
+    if geo is None:
+        return 0
 
     out = ezdxf.new("R2010")
     out.header["$INSUNITS"] = 4          # 毫米
     msp = out.modelspace()
     kept = 0
-    for face in faces:
+    for face in _polygons(geo):
         if face.area < MIN_AREA:
             continue
         msp.add_lwpolyline(list(face.exterior.coords), close=True, dxfattribs={"layer": "0"})
@@ -132,20 +196,49 @@ def clean_to_file(src: str, dst: str) -> int:
 
 def repair_missing(cfg: Config, jobs: Iterable[Dict]) -> List[Dict]:
     """对缺输出的 DXF 做轮廓重构，返回可直接送进修复脚本的任务。"""
+    return prepare(cfg, [j for j in jobs if not os.path.exists(j["out"])])
+
+
+def prepare(cfg: Config, jobs: Iterable[Dict], tol: float = 0.002) -> List[Dict]:
+    """重构轮廓，并做 DXF 回传校验。
+
+    回传校验比较"原图"与"清洗后"的面积与孔数：两者必须完全一致，
+    否则说明重构把孔填了或把外轮廓吃掉了，这样的轮廓坚决不能送去建模。
+    输出先写到 `<原名>.fix.SLDPRT`，Python 侧校验体积通过后才替换正式件。
+    """
     fixed: List[Dict] = []
     for job in jobs:
-        if os.path.exists(job["out"]):
-            continue
         tag = hashlib.md5(job["dxf"].encode("utf-8")).hexdigest()[:8]
         cleaned = os.path.join(cfg.clean_dir, tag + ".dxf")
         try:
+            before = analyze(job["dxf"])
             kept = clean_to_file(job["dxf"], cleaned)
+            after = analyze(cleaned)
         except Exception as exc:
             print("  重构失败 %s: %s" % (job["rel"], exc))
             continue
-        if not kept:
+
+        if not kept or after["geo"] is None:
             print("  无可成面轮廓 %s" % job["rel"])
             continue
-        fixed.append({"dxf": cleaned, "thickness": job["thickness"], "out": job["out"], "rel": job["rel"]})
-        print("  已重构 %s -> %d 个轮廓" % (job["rel"], kept))
+
+        area_diff = abs(after["area_mm2"] - before["area_mm2"])
+        ok_area = area_diff <= max(1.0, before["area_mm2"] * tol)
+        if not ok_area or after["holes"] != before["holes"]:
+            print("  回传校验不通过 %s：原图 孔=%d 面积=%.2f → 清洗后 孔=%d 面积=%.2f"
+                  % (job["rel"], before["holes"], before["area_mm2"],
+                     after["holes"], after["area_mm2"]))
+            continue
+
+        print("  已重构 %s -> %d 个轮廓，孔=%d，面积=%.2f mm²（与原图一致）"
+              % (job["rel"], kept, after["holes"], after["area_mm2"]))
+        fixed.append({
+            "dxf": cleaned,
+            "thickness": job["thickness"],
+            "out": job["out"] + ".fix.SLDPRT",
+            "final": job["out"],
+            "rel": job["rel"],
+            "expect_m3": after["area_mm2"] * job["thickness"] / 1e9,
+            "holes": after["holes"],
+        })
     return fixed

@@ -39,11 +39,11 @@ python run.py --root "<DXF目录>" --workdir "<工作区>" run --limit 5
 # 3) 全量
 python run.py --root "<DXF目录>" --workdir "<工作区>" run
 
-# 4) 补齐
+# 4) 补齐/重建（缺失 + 孔没切掉的件）
 python run.py --root "<DXF目录>" --workdir "<工作区>" repair
 
-# 5) 验收（覆盖率 + 深度）
-python run.py --root "<DXF目录>" --workdir "<工作区>" verify --depth
+# 5) 验收（覆盖率 + 深度 + 逐件体积比对）
+python run.py --root "<DXF目录>" --workdir "<工作区>" verify --depth --geometry
 ```
 
 ### 必须遵守
@@ -85,9 +85,11 @@ NewDocument(模板)
 
 1. `verify`：按目录打印 `dxf / sldprt` 数量，缺失必须为 0。
 2. `verify --depth`：每种厚度抽一件，`Extrusion.GetDefinition().GetDepth(True)` 应等于 `厚度/1000` 米。
-3. 结构抽验：特征树应是 `草图1(ProfileFeature) → 凸台-拉伸1(Extrusion)`，单次盲孔拉伸，无多余特征。
-4. 文件大小抽查：同批零件不应出现 0 字节或异常小文件。
-5. 已有零件保护：确认用户原有文件的时间戳未被改动（脚本对已存在输出跳过）。
+3. `verify --geometry`：逐件比对 `MassProperty.Volume` 与 DXF 理论体积（净面积×厚度），偏差须 ≤ 0.5%；
+   偏大通常就是孔没切掉。
+4. 结构抽验：特征树应是 `草图1(ProfileFeature) → 凸台-拉伸1(Extrusion)`，单次盲孔拉伸，无多余特征。
+5. 文件大小抽查：同批零件不应出现 0 字节或异常小文件。
+6. 已有零件保护：确认用户原有文件的时间戳未被改动（脚本对已存在输出跳过）。
 
 ## 故障处理（按症状）
 
@@ -95,6 +97,7 @@ NewDocument(模板)
 |---|---|---|
 | 日志停在 `S5`/`S6`/`S8` 不动，SW 进程还在 | 隐藏模态框（常见 393×106）挡住 | 等守护进程 100 秒判死后自动重启；不要手点 |
 | `S9 extrude False` | 轮廓不闭合 / 共享边重复 / 含 INSERT | `repair` 子命令重构轮廓 |
+| 零件体积比理论值大 2%~15% | 重建时 `unary_union` 把孔里的面又并了回去，孔被填平 | 轮廓装配必须按包含层次做差集，偶数层实体、奇数层孔；`analyze()` 已内置 |
 | `S10 类型不匹配` | `SaveAs4` 的 ByRef 参数 | 用 `SaveAsSilent`，`FileExists` 判成功 |
 | 中文路径乱码、路径找不到 | VBS 以 UTF-8 写盘 | VBS 必须 `encoding="gbk"` 落盘 |
 | 宏完全没有日志 | VBA 编译错误框是隐藏的 | 改用 cscript + VBS，或先枚举隐藏窗口 |

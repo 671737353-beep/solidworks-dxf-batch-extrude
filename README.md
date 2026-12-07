@@ -84,22 +84,24 @@ python run.py --root "D:\图纸目录" --workdir "D:\建模工作区" run
 
 SolidWorks 会由脚本自动拉起（首次需等约 55 秒完成启动）。运行期间不要手动操作 SolidWorks。
 
-### 4. 补齐失败件
+### 4. 补齐/重建
 
 ```powershell
 python run.py --root "D:\图纸目录" --workdir "D:\建模工作区" repair
 ```
 
-对缺失的零件做轮廓重构后重跑。实测 24 个"脏"DXF 全部补齐。
+先逐件比对"零件实际体积"与"DXF 理论体积"，把**缺失的**和**几何不符的**（最典型是孔没切掉）一起
+处理：重构轮廓 → 回传校验（孔数、面积必须与原图一致）→ 重建到 `.fix.SLDPRT` → 体积校验通过才替换正式件。
 
 ### 5. 验收
 
 ```powershell
 python run.py --root "D:\图纸目录" --workdir "D:\建模工作区" verify
-python run.py --root "D:\图纸目录" --workdir "D:\建模工作区" verify --depth
+python run.py --root "D:\图纸目录" --workdir "D:\建模工作区" verify --depth --geometry
 ```
 
-第一条按目录逐个核对 `dxf` 与 `sldprt` 数量；第二条每种厚度抽一件，读 `Extrusion` 的真实深度。
+第一条按目录逐个核对 `dxf` 与 `sldprt` 数量；`--depth` 每种厚度抽一件读真实深度；
+`--geometry` 逐件比对体积，孔漏切会显示"体积偏大 x%"。
 
 一条龙：
 
@@ -115,12 +117,16 @@ python run.py --root "D:\图纸目录" --workdir "D:\建模工作区" all --dept
 |---|---|
 | `scan` | 只扫描，打印总数、待处理、无标记、厚度歧义、厚度分布 |
 | `run` | 批量建模；`--only-dir` 限定子目录，`--limit` 限定件数，`--stall` 调整卡死阈值（默认 100 秒） |
-| `repair` | 对缺失件做轮廓重构并重跑 |
-| `verify` | 覆盖率核对；加 `--depth` 做深度抽样 |
-| `all` | `run` → 有缺件就 `repair`（最多两轮）→ `verify` |
+| `repair` | 缺件 + 几何不符件一起重建（含 DXF 回传校验与体积校验） |
+| `verify` | 覆盖率核对；`--depth` 深度抽样；`--geometry` 体积比对查漏孔 |
+| `all` | `run` → `repair`（缺失/孔没切，最多两轮）→ `verify` |
 
 `all` 的补齐判定看的是**输出文件是否真的生成**，不是脚本是否跑完：`FeatureExtrusion3`
 返回 `Nothing` 时整个 VBS 仍会正常收尾打印 `VBS DONE`，只看这个会漏掉失败件。
+
+孔是否真的切掉，只能靠体积：理论体积 = 重构后净面积 × 厚度，与零件的
+`MassProperty.Volume` 比较，偏差 > 0.5% 即判不合格。圆弧离散化带来的固有误差约 0.05%，
+而几个小孔漏切通常在 2%~15%，区分度足够。
 
 通用参数：
 

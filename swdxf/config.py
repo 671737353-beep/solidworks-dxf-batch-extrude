@@ -47,6 +47,10 @@ class Config:
         return os.path.join(self.workdir, "_depth_log.txt")
 
     @property
+    def volume_log_path(self) -> str:
+        return os.path.join(self.workdir, "_volume_log.txt")
+
+    @property
     def batch_vbs(self) -> str:
         return os.path.join(self.workdir, "_run_dxf.vbs")
 
@@ -57,6 +61,10 @@ class Config:
     @property
     def depth_vbs(self) -> str:
         return os.path.join(self.workdir, "_verify_depth.vbs")
+
+    @property
+    def volume_vbs(self) -> str:
+        return os.path.join(self.workdir, "_verify_volume.vbs")
 
     @property
     def skip_file(self) -> str:

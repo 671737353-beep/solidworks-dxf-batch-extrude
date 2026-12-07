@@ -45,7 +45,7 @@ VBS_HEADER = [
 # 阶段标记 S1..S12 是判断卡在哪一步的唯一依据，不要删。
 PROCESS_ONE = [
     "Function ProcessOne(dxf, thk, outPath)",
-    "  Dim m, f, sk, idat, pname, ok",
+    "  Dim m, f, sk, idat, pname, ok, mp",
     "  ProcessOne = 0",
     "  On Error Resume Next",
     "",
@@ -125,6 +125,16 @@ PROCESS_ONE = [
     "    Exit Function",
     "  End If",
     "  m.EditRebuild3",
+    "  Err.Clear",
+    "",
+    "  ' 体积是判断孔有没有真正切掉的关键：孔漏切时体积会明显偏大",
+    "  Set mp = m.Extension.CreateMassProperty",
+    "  If mp Is Nothing Then",
+    '    LogMsg "S9b vol=NA err=" & Err.Number',
+    "  Else",
+    "    mp.UseSystemUnits = True",
+    '    LogMsg "S9b vol=" & mp.Volume',
+    "  End If",
     "  Err.Clear",
     "",
     "  ok = m.SaveAsSilent(outPath, False)",
@@ -288,3 +298,59 @@ def write_depth_probe(cfg: Config, samples: Iterable[Dict]) -> str:
     lines += ['LogMsg "END"', 'WScript.Echo "depth probe done"']
     _write(cfg.depth_vbs, lines)
     return cfg.depth_vbs
+
+
+def write_volume_probe(cfg: Config, jobs: Iterable[Dict]) -> str:
+    """写体积探针：打开每个零件读体积（m³）与表面积，用于和 DXF 理论值比对。
+
+    孔漏切时体积会明显偏大；少切了料或厚度错会偏小。这是唯一能
+    在没有图纸对照的情况下自证"孔真的切掉了"的量化手段。
+    """
+    items = list(jobs)
+    lines = [
+        "Option Explicit",
+        'Const LOGF = "%s"' % cfg.volume_log_path,
+        "Dim fso",
+        'Set fso = CreateObject("Scripting.FileSystemObject")',
+        "Sub LogMsg(s)",
+        "  Dim g",
+        "  Set g = fso.OpenTextFile(LOGF, 8, True)",
+        "  g.WriteLine s",
+        "  g.Close",
+        "End Sub",
+        "Dim app, m, mp",
+        "On Error Resume Next",
+        'Set app = GetObject(, "SldWorks.Application")',
+        "If app Is Nothing Then",
+        '  Set app = CreateObject("SldWorks.Application")',
+        "End If",
+        "If app Is Nothing Then",
+        '  LogMsg "NOAPP"',
+        "  WScript.Quit 1",
+        "End If",
+    ]
+    for job in items:
+        lines += [
+            'app.CloseAllDocuments True',
+            "Err.Clear",
+            'Set m = app.OpenDoc("%s", 1)' % _escape(job["out"]),
+            "If m Is Nothing Then",
+            '  LogMsg "V|OPENFAIL|%s|err=" & Err.Number' % _escape(job["out"]),
+            "  Err.Clear",
+            "Else",
+            "  m.EditRebuild3",
+            "  Err.Clear",
+            "  Set mp = m.Extension.CreateMassProperty",
+            "  If mp Is Nothing Then",
+            '    LogMsg "V|%s|NA|err=" & Err.Number' % _escape(job["out"]),
+            "  Else",
+            "    mp.UseSystemUnits = True",
+            '    LogMsg "V|%s|" & mp.Volume & "|" & mp.SurfaceArea' % _escape(job["out"]),
+            "  End If",
+            "  Err.Clear",
+            "  app.CloseDoc m.GetTitle",
+            "End If",
+        ]
+    lines += ['LogMsg "END"', 'WScript.Echo "volume probe done"']
+    _write(cfg.volume_vbs, lines)
+    return cfg.volume_vbs

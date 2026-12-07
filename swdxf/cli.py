@@ -17,6 +17,9 @@ from . import repair, runner, vbsgen, verify
 from .config import DEFAULT_SW_EXE, DEFAULT_TEMPLATE, THICKNESS_PATTERN, Config
 from .scan import load_skip_list, pending, scan
 
+# 体积比对容差：圆弧离散化本身约 0.05%，留到 0.5% 仍能抓出漏切的小孔
+GEOM_TOL = 0.005
+
 
 def build_config(args) -> Config:
     return Config(
@@ -76,14 +79,27 @@ def cmd_run(cfg: Config, args) -> int:
 
 
 def cmd_repair(cfg: Config, args) -> int:
+    """补齐缺失件，并重建"几何不符"的件（孔没切、体积不对）。"""
     jobs, _, _ = scan(cfg.root, cfg.pattern)
     missing = [j for j in jobs if not os.path.exists(j["out"])]
-    if not missing:
-        print("没有缺失的零件")
+    existing = [j for j in jobs if os.path.exists(j["out"])]
+
+    bad = []
+    if existing:
+        if not runner.sw_running():
+            runner.start_sw(cfg)
+        print("几何校验已有 %d 件（零件体积 vs DXF 理论体积）…" % len(existing))
+        rows = verify.geometry_check(cfg, existing, tol=GEOM_TOL)
+        bad = [r["job"] for r in rows if not r["ok"]]
+        verify.print_geometry(rows)
+
+    todo = missing + bad
+    if not todo:
+        print("没有缺失或几何不符的零件")
         return 0
 
-    print("缺失 %d 件，开始重构轮廓" % len(missing))
-    fix_jobs = repair.repair_missing(cfg, missing)
+    print("需要修复 %d 件（缺失 %d，几何不符 %d）" % (len(todo), len(missing), len(bad)))
+    fix_jobs = repair.prepare(cfg, todo)
     if not fix_jobs:
         print("没有可修复的轮廓")
         return 1
@@ -95,19 +111,46 @@ def cmd_repair(cfg: Config, args) -> int:
     vbs = vbsgen.write_fix(cfg, fix_jobs)
     print(runner.run_vbs(vbs))
 
-    still = [j for j in fix_jobs if not os.path.exists(j["out"])]
-    print("修复后仍缺失: %d" % len(still))
-    for j in still:
-        print("  " + j["rel"])
+    vols = verify.read_job_volumes(cfg.fix_log_path)
+    done, still = 0, []
+    for job in fix_jobs:
+        got = vols.get(os.path.normcase(os.path.abspath(job["out"])))
+        expect = job["expect_m3"]
+        good = (got is not None and expect > 0
+                and abs(got - expect) / expect <= GEOM_TOL
+                and os.path.exists(job["out"]))
+        if good:
+            os.replace(job["out"], job["final"])
+            done += 1
+        else:
+            if os.path.exists(job["out"]):
+                os.remove(job["out"])
+            still.append(job["rel"])
+            print("  体积校验未通过 %s：理论 %.6f m³，实际 %s"
+                  % (job["rel"], expect, "取不到" if got is None else "%.6f m³" % got))
+
+    print("修复成功 %d 件，仍缺 %d 件" % (done, len(still)))
+    for rel in still:
+        print("  " + rel)
     return 0 if not still else 1
 
 
 def cmd_verify(cfg: Config, args) -> int:
     result = verify.coverage(cfg.root, cfg.pattern)
     verify.print_coverage(result, cfg.root)
+    jobs, _, _ = scan(cfg.root, cfg.pattern)
+    exist = [j for j in jobs if os.path.exists(j["out"])]
+    failed = bool(result["missing"])
 
-    if args.depth and result["generated"]:
-        jobs, _, _ = scan(cfg.root, cfg.pattern)
+    if getattr(args, "geometry", False) and exist:
+        if not runner.sw_running():
+            runner.start_sw(cfg)
+        print("-" * 62)
+        rows = verify.geometry_check(cfg, exist, tol=GEOM_TOL)
+        verify.print_geometry(rows)
+        failed = failed or any(not r["ok"] for r in rows)
+
+    if getattr(args, "depth", False) and result["generated"]:
         if not runner.sw_running():
             runner.start_sw(cfg)
         data = verify.depth_check(cfg, jobs)
@@ -121,9 +164,9 @@ def cmd_verify(cfg: Config, args) -> int:
             print("  %2dmm -> %.4f m  %s" % (thick, info["depth_m"], "OK" if ok else "不符"))
         if not data:
             print("  未取到深度数据，请确认 SolidWorks 可正常打开零件")
-        return 0 if not result["missing"] and not bad else 1
+        failed = failed or bool(bad)
 
-    return 0 if not result["missing"] else 1
+    return 1 if failed else 0
 
 
 def cmd_all(cfg: Config, args) -> int:
@@ -135,13 +178,13 @@ def cmd_all(cfg: Config, args) -> int:
     """
     cmd_run(cfg, args)
     for round_no in (1, 2):
-        jobs, _, _ = scan(cfg.root, cfg.pattern)
-        missing = [j for j in jobs if not os.path.exists(j["out"])]
-        if not missing:
+        # cmd_repair 会自己判断"缺失 + 几何不符"，没有要修的会立刻返回 0
+        failed = cmd_repair(cfg, args)
+        if failed == 0:
             break
-        print("第 %d 轮补齐: %d 件" % (round_no, len(missing)))
-        if cmd_repair(cfg, args) != 0:
-            break
+        print("第 %d 轮修复后仍有问题" % round_no)
+    # repair 阶段已经逐件校验过体积，这里只做覆盖率与深度，避免重复打开 50 多个文件
+    args.geometry = False
     return cmd_verify(cfg, args)
 
 
@@ -170,6 +213,8 @@ def main(argv=None) -> int:
 
     p_verify = sub.add_parser("verify", help="按目录核对覆盖率")
     p_verify.add_argument("--depth", action="store_true", help="同时抽样校验拉伸深度")
+    p_verify.add_argument("--geometry", action="store_true",
+                          help="逐件比对零件体积与 DXF 理论体积（查孔有没有切掉）")
     p_verify.set_defaults(func=cmd_verify)
 
     p_all = sub.add_parser("all", help="run -> repair -> verify 一条龙")
@@ -177,6 +222,7 @@ def main(argv=None) -> int:
     p_all.add_argument("--limit", type=int, default=0)
     p_all.add_argument("--stall", type=int, default=100)
     p_all.add_argument("--depth", action="store_true")
+    p_all.add_argument("--geometry", action="store_true")
     p_all.set_defaults(func=cmd_all)
 
     args = parser.parse_args(argv)

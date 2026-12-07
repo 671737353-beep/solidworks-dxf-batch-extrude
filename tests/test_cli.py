@@ -48,7 +48,8 @@ class AllFlowTest(unittest.TestCase):
             self.assertEqual(len(repair_calls), 1, "缺件时必须自动补齐")
             self.assertEqual(ver.call_count, 1)
 
-    def test_no_repair_when_all_present(self):
+    def test_second_round_skipped_when_nothing_to_fix(self):
+        """全齐时仍要走一次 repair 做几何校验，但不该反复重跑。"""
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "a-M8.SLDPRT")
             with open(out, "w", encoding="utf-8") as fh:
@@ -64,7 +65,7 @@ class AllFlowTest(unittest.TestCase):
                  mock.patch.object(cli, "cmd_verify", return_value=0):
                 cli.cmd_all(_cfg(tmp), _args(tmp))
 
-            self.assertEqual(repair_calls, [], "全齐时不应触发补齐")
+            self.assertEqual(len(repair_calls), 1, "只需一次校验，不应重跑")
 
 
 if __name__ == "__main__":
