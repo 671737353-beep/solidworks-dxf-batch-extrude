@@ -117,7 +117,10 @@ python run.py --root "D:\图纸目录" --workdir "D:\建模工作区" all --dept
 | `run` | 批量建模；`--only-dir` 限定子目录，`--limit` 限定件数，`--stall` 调整卡死阈值（默认 100 秒） |
 | `repair` | 对缺失件做轮廓重构并重跑 |
 | `verify` | 覆盖率核对；加 `--depth` 做深度抽样 |
-| `all` | `run` → 失败则 `repair` → `verify` |
+| `all` | `run` → 有缺件就 `repair`（最多两轮）→ `verify` |
+
+`all` 的补齐判定看的是**输出文件是否真的生成**，不是脚本是否跑完：`FeatureExtrusion3`
+返回 `Nothing` 时整个 VBS 仍会正常收尾打印 `VBS DONE`，只看这个会漏掉失败件。
 
 通用参数：
 

@@ -65,7 +65,14 @@ def cmd_run(cfg: Config, args) -> int:
     summary = runner.supervise(cfg, todo, stall_seconds=args.stall)
     print("结果: ok=%(ok)d 拉伸失败=%(extrude_failed)d 跳过=%(skipped)d 完成=%(done)s"
           % summary)
-    return 0 if summary["done"] else 1
+
+    # 只有 VBS 正常收尾还不够：拉伸失败的件不算成功，必须让上层去补齐
+    missing = [j for j in todo if not os.path.exists(j["out"])]
+    if missing:
+        print("未生成: %d 件" % len(missing))
+        for j in missing:
+            print("  " + j["rel"])
+    return 0 if (summary["done"] and not missing) else 1
 
 
 def cmd_repair(cfg: Config, args) -> int:
@@ -120,9 +127,21 @@ def cmd_verify(cfg: Config, args) -> int:
 
 
 def cmd_all(cfg: Config, args) -> int:
-    rc = cmd_run(cfg, args)
-    if rc != 0:
-        cmd_repair(cfg, args)
+    """建模 -> 补齐 -> 验收。
+
+    补齐以"输出文件是否真的存在"为准，而不是以 VBS 是否跑完为准：
+    拉伸失败（FeatureExtrusion 返回 Nothing）时脚本仍会正常收尾，
+    这里必须能识别出来并自动进入脏轮廓重构。
+    """
+    cmd_run(cfg, args)
+    for round_no in (1, 2):
+        jobs, _, _ = scan(cfg.root, cfg.pattern)
+        missing = [j for j in jobs if not os.path.exists(j["out"])]
+        if not missing:
+            break
+        print("第 %d 轮补齐: %d 件" % (round_no, len(missing)))
+        if cmd_repair(cfg, args) != 0:
+            break
     return cmd_verify(cfg, args)
 
 
