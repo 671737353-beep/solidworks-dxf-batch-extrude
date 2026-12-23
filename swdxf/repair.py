@@ -152,9 +152,10 @@ def assemble(faces: Sequence):
 
     order = _dedupe(faces)
     # 判包含必须只看外环，否则"带孔的外轮廓"会把自己的孔排除在外，孔里那个面就被判成实体。
-    # 父子关系不能按面积大小决定：个别图纸内轮廓围出的面积反而比外轮廓大，
-    # 必须对所有面两两做包含判定，取最小包围面作为父面。
+    # 父子关系对所有面两两做包含判定：包围面的外环必须比自身外环大（外框扣掉内孔后
+    # 自身面积可能反而更小，所以比外环面积，不能比扣孔后的面面积），取最小包围面作父面。
     shells = [Polygon(face.exterior.coords) for face in order]
+    ring_area = [s.area for s in shells]
     n = len(order)
     parent: List[int] = [-1] * n
     for i in range(n):
@@ -164,10 +165,9 @@ def assemble(faces: Sequence):
         for j in range(n):
             if j == i:
                 continue
-            # 包围面必须比自身大，避免代表点落在内孔里造成互相包含
-            if order[j].area > order[i].area and shells[j].contains(point):
-                if best_area is None or order[j].area < best_area:
-                    best, best_area = j, order[j].area
+            if ring_area[j] > ring_area[i] and shells[j].contains(point):
+                if best_area is None or ring_area[j] < best_area:
+                    best, best_area = j, ring_area[j]
         parent[i] = best
 
     def depth(i: int) -> int:
