@@ -27,6 +27,27 @@ from .config import Config
 SNAP = 3          # 端点吸附到 0.001 mm
 MIN_AREA = 1.0    # 小于 1 mm^2 的面视为噪声
 
+# 参考/标注图层：这些图层上的实体不参与轮廓提取。
+# 注意：不能按线型（虚线/中心线）过滤——临时虚线图纸里 14 段轮廓本身就是虚线，
+# 按线型筛会把外轮廓切掉。
+SKIP_LAYER_KEYWORDS = (
+    "中心线", "虚线", "尺寸线", "剖面线", "隐藏", "标注", "参考", "构造",
+    "center", "hidden", "construction", "dim", "hatch", "defpoints", "reference",
+)
+# 这些实体类型本身就是标注/辅助线，不参与成面。
+SKIP_ENTITY_TYPES = {
+    "TEXT", "MTEXT", "DIMENSION", "LEADER", "MLEADER", "RAY", "XLINE",
+    "HATCH", "POINT", "SOLID", "ATTDEF", "ATTRIB", "MULTILEADER",
+    "VIEWPORT", "IMAGE", "WIPEOUT",
+}
+
+
+def _is_reference(entity) -> bool:
+    ln = (entity.dxf.layer or "").lower()
+    if any(k in ln for k in SKIP_LAYER_KEYWORDS):
+        return True
+    return entity.dxftype() in SKIP_ENTITY_TYPES
+
 
 def _discretize(entity, sink: List[List[Tuple[float, float]]]) -> None:
     """把一个 DXF 实体离散成若干线段。"""
@@ -153,13 +174,22 @@ def assemble(faces: Sequence):
 
 
 def analyze(src: str) -> Dict:
-    """读 DXF，返回装配后的实体、面积（mm²）、孔数与面数。"""
+    """读 DXF，返回装配后的实体、面积（mm²）、孔数与面数。
+
+    multi=True 表示图纸里有多个互不相连的实体（例如另一个独立支架），
+    这类不能自动重建，必须人工确认，避免把多体图纸修成单体。
+    """
     doc = ezdxf.readfile(src)
     segs: List[Sequence[Tuple[float, float]]] = []
+    skipped = 0
     for entity in doc.modelspace():
+        if _is_reference(entity):
+            skipped += 1
+            continue
         _discretize(entity, segs)
     if not segs:
-        return {"geo": None, "area_mm2": 0.0, "holes": 0, "faces": 0}
+        return {"geo": None, "area_mm2": 0.0, "holes": 0, "faces": 0,
+                "multi": False, "skipped": skipped}
 
     geo = assemble(list(polygonize(unary_union(MultiLineString(segs)))))
     polys = _polygons(geo)
@@ -168,6 +198,8 @@ def analyze(src: str) -> Dict:
         "area_mm2": sum(p.area for p in polys),
         "holes": sum(len(p.interiors) for p in polys),
         "faces": len(polys),
+        "multi": len(polys) > 1,
+        "skipped": skipped,
     }
 
 
@@ -218,6 +250,13 @@ def prepare(cfg: Config, jobs: Iterable[Dict], tol: float = 0.002) -> List[Dict]
             print("  重构失败 %s: %s" % (job["rel"], exc))
             continue
 
+        if before["geo"] is None:
+            print("  无闭合轮廓 %s" % job["rel"])
+            continue
+        if before["multi"]:
+            print("  多实体（%d 个互不相连的面），需人工确认，跳过自动修复: %s"
+                  % (before["faces"], job["rel"]))
+            continue
         if not kept or after["geo"] is None:
             print("  无可成面轮廓 %s" % job["rel"])
             continue
@@ -231,14 +270,14 @@ def prepare(cfg: Config, jobs: Iterable[Dict], tol: float = 0.002) -> List[Dict]
             continue
 
         print("  已重构 %s -> %d 个轮廓，孔=%d，面积=%.2f mm²（与原图一致）"
-              % (job["rel"], kept, after["holes"], after["area_mm2"]))
+              % (job["rel"], kept, before["holes"], before["area_mm2"]))
         fixed.append({
             "dxf": cleaned,
             "thickness": job["thickness"],
             "out": job["out"] + ".fix.SLDPRT",
             "final": job["out"],
             "rel": job["rel"],
-            "expect_m3": after["area_mm2"] * job["thickness"] / 1e9,
-            "holes": after["holes"],
+            "expect_m3": before["area_mm2"] * job["thickness"] / 1e9,
+            "holes": before["holes"],
         })
     return fixed

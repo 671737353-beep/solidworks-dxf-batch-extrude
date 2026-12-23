@@ -73,6 +73,55 @@ class HolePreservationTest(unittest.TestCase):
             expect = 10000 - math.pi * 900 + math.pi * 100
             self.assertAlmostEqual(info["area_mm2"], expect, delta=expect * 0.002)
 
+    def test_frame_big_opening_kept(self):
+        """框架件：大内孔必须保留，不能被填成实心板。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "框架-P12.dxf")
+            doc = ezdxf.new("R2010")
+            msp = doc.modelspace()
+            msp.add_lwpolyline([(0, 0), (200, 0), (200, 160), (0, 160)], close=True)
+            msp.add_lwpolyline([(30, 30), (170, 30), (170, 130), (30, 130)], close=True)
+            # 两个安装孔在左右板带上，不在大内孔里
+            msp.add_circle((15, 80), 5)
+            msp.add_circle((185, 80), 5)
+            doc.saveas(src)
+
+            info = repair.analyze(src)
+            self.assertFalse(info["multi"])
+            self.assertEqual(info["holes"], 3)
+            expect = 200 * 160 - 140 * 100 - 2 * math.pi * 25
+            self.assertAlmostEqual(info["area_mm2"], expect, delta=expect * 0.002)
+
+    def test_reference_layer_ignored(self):
+        """中心线/标注图层上的辅助线和文字不参与成面。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "参考线-M8.dxf")
+            doc = ezdxf.new("R2010")
+            doc.layers.add("中心线层")
+            doc.layers.add("尺寸线层")
+            msp = doc.modelspace()
+            msp.add_lwpolyline([(0, 0), (100, 0), (100, 100), (0, 100)], close=True)
+            msp.add_line((50, -20), (50, 120), dxfattribs={"layer": "中心线层"})
+            msp.add_mtext("100", dxfattribs={"layer": "尺寸线层"})
+            doc.saveas(src)
+
+            info = repair.analyze(src)
+            self.assertAlmostEqual(info["area_mm2"], 10000.0, delta=1.0)
+            self.assertEqual(info["holes"], 0)
+
+    def test_multi_body_detected(self):
+        """两个互不相连的方块应被判为多实体，不能自动重建。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "两件-M8.dxf")
+            doc = ezdxf.new("R2010")
+            msp = doc.modelspace()
+            msp.add_lwpolyline([(0, 0), (40, 0), (40, 40), (0, 40)], close=True)
+            msp.add_lwpolyline([(100, 0), (140, 0), (140, 40), (100, 40)], close=True)
+            doc.saveas(src)
+
+            info = repair.analyze(src)
+            self.assertTrue(info["multi"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,3 +5,4 @@ __pycache__/
 _clean/
 _skip.txt
 .venv/
+_work/

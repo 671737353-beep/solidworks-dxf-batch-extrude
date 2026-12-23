@@ -152,13 +152,28 @@ def geometry_check(cfg: Config, jobs: List[Dict], tol: float = 0.01,
             info = repair.analyze(job["dxf"])
         except Exception as exc:
             rows.append({"job": job, "expect_m3": 0.0, "actual_m3": 0.0,
-                         "rel": 0.0, "ok": False, "note": "DXF 读取失败: %s" % exc})
+                         "rel": 0.0, "ok": False, "holes": 0,
+                         "note": "DXF 读取失败: %s" % exc})
             continue
+
+        if info["geo"] is None:
+            rows.append({"job": job, "expect_m3": 0.0, "actual_m3": 0.0,
+                         "rel": 0.0, "ok": False, "holes": 0,
+                         "note": "无闭合轮廓，需人工确认"})
+            continue
+        if info["multi"]:
+            rows.append({"job": job, "expect_m3": 0.0, "actual_m3": 0.0,
+                         "rel": 0.0, "ok": False, "holes": info["holes"],
+                         "note": "多实体（%d 个互不相连的面），需人工确认，不自动重建"
+                                 % info["faces"]})
+            continue
+
         expect = info["area_mm2"] * job["thickness"] / 1e9
         got = actual.get(os.path.normcase(os.path.abspath(job["out"])))
         if got is None or expect <= rel_floor:
             rows.append({"job": job, "expect_m3": expect, "actual_m3": 0.0,
-                         "rel": 0.0, "ok": False, "note": "取不到体积"})
+                         "rel": 0.0, "ok": False, "holes": info["holes"],
+                         "note": "取不到体积"})
             continue
         rel = (got - expect) / expect
         rows.append({

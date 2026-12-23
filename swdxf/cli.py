@@ -84,14 +84,26 @@ def cmd_repair(cfg: Config, args) -> int:
     missing = [j for j in jobs if not os.path.exists(j["out"])]
     existing = [j for j in jobs if os.path.exists(j["out"])]
 
-    bad = []
+    bad, manual = [], []
     if existing:
         if not runner.sw_running():
             runner.start_sw(cfg)
         print("几何校验已有 %d 件（零件体积 vs DXF 理论体积）…" % len(existing))
         rows = verify.geometry_check(cfg, existing, tol=GEOM_TOL)
-        bad = [r["job"] for r in rows if not r["ok"]]
         verify.print_geometry(rows)
+        for r in rows:
+            if r["ok"]:
+                continue
+            if "人工确认" in r["note"]:
+                manual.append(r["job"])
+            else:
+                bad.append(r["job"])
+
+    if manual:
+        print("-" * 62)
+        print("以下为多实体/无轮廓等需要人工确认的件，不会自动重建：")
+        for job in manual:
+            print("  " + job["rel"])
 
     todo = missing + bad
     if not todo:
@@ -120,13 +132,19 @@ def cmd_repair(cfg: Config, args) -> int:
                 and abs(got - expect) / expect <= GEOM_TOL
                 and os.path.exists(job["out"]))
         if good:
+            # 原文件先留一份 .bak 备份，新件体积校验通过后再替换
+            if os.path.exists(job["final"]):
+                bak = job["final"] + ".bak.SLDPRT"
+                if os.path.exists(bak):
+                    os.remove(bak)
+                os.replace(job["final"], bak)
             os.replace(job["out"], job["final"])
             done += 1
         else:
             if os.path.exists(job["out"]):
                 os.remove(job["out"])
             still.append(job["rel"])
-            print("  体积校验未通过 %s：理论 %.6f m³，实际 %s"
+            print("  体积校验未通过 %s：理论 %.6f m³，实际 %s（原文件保留）"
                   % (job["rel"], expect, "取不到" if got is None else "%.6f m³" % got))
 
     print("修复成功 %d 件，仍缺 %d 件" % (done, len(still)))
