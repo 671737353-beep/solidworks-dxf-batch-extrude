@@ -109,6 +109,15 @@ class HolePreservationTest(unittest.TestCase):
             self.assertAlmostEqual(info["area_mm2"], 10000.0, delta=1.0)
             self.assertEqual(info["holes"], 0)
 
+    def test_assemble_independent_of_order(self):
+        """父子关系按包含判定，面传入顺序/面积大小不影响孔的保留。"""
+        from shapely.geometry import Polygon
+        outer = Polygon([(0, 0), (100, 0), (100, 100), (0, 100)])
+        inner = Polygon([(30, 30), (70, 30), (70, 70), (30, 70)])
+        geo = repair.assemble([inner, outer])   # 乱序传入
+        self.assertAlmostEqual(geo.area, 10000 - 1600, delta=1.0)
+        self.assertEqual(len(geo.interiors), 1)
+
     def test_multi_body_detected(self):
         """两个互不相连的方块应被判为多实体，不能自动重建。"""
         with tempfile.TemporaryDirectory() as tmp:

@@ -150,20 +150,37 @@ def assemble(faces: Sequence):
     if not faces:
         return None
 
-    order = sorted(_dedupe(faces), key=lambda f: f.area, reverse=True)
-    # 判包含必须只看外环，否则"带孔的外轮廓"会把自己的孔排除在外，孔里那个面就被判成实体
+    order = _dedupe(faces)
+    # 判包含必须只看外环，否则"带孔的外轮廓"会把自己的孔排除在外，孔里那个面就被判成实体。
+    # 父子关系不能按面积大小决定：个别图纸内轮廓围出的面积反而比外轮廓大，
+    # 必须对所有面两两做包含判定，取最小包围面作为父面。
     shells = [Polygon(face.exterior.coords) for face in order]
-    depth: Dict[int, int] = {}
-    for i, face in enumerate(order):
-        parent = None
-        point = face.representative_point()
-        for j in range(i):                      # 面积递减，最后一个命中的就是最小包围面
-            if shells[j].contains(point):
-                parent = j
-        depth[i] = 0 if parent is None else depth[parent] + 1
+    n = len(order)
+    parent: List[int] = [-1] * n
+    for i in range(n):
+        point = order[i].representative_point()
+        best = -1
+        best_area = None
+        for j in range(n):
+            if j == i:
+                continue
+            # 包围面必须比自身大，避免代表点落在内孔里造成互相包含
+            if order[j].area > order[i].area and shells[j].contains(point):
+                if best_area is None or order[j].area < best_area:
+                    best, best_area = j, order[j].area
+        parent[i] = best
 
-    solids = [order[i] for i in depth if depth[i] % 2 == 0]
-    holes = [order[i] for i in depth if depth[i] % 2 == 1]
+    def depth(i: int) -> int:
+        d = 0
+        seen = set()
+        while parent[i] != -1 and i not in seen:
+            seen.add(i)
+            i = parent[i]
+            d += 1
+        return d
+
+    solids = [order[i] for i in range(n) if depth(i) % 2 == 0]
+    holes = [order[i] for i in range(n) if depth(i) % 2 == 1]
     if not solids:
         return None
 
