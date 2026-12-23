@@ -31,6 +31,10 @@ class ThicknessPatternTest(unittest.TestCase):
     def test_multi_digit(self):
         self.assertEqual(re.findall(THICKNESS_PATTERN, "底板-P30"), ["30"])
 
+    def test_space_between_marker_and_number(self):
+        # P 与数字之间有空格也要识别（如 6-1-杆头挡板-P 20）
+        self.assertEqual(re.findall(THICKNESS_PATTERN, "6-1-杆头挡板-P 20"), ["20"])
+
 
 class ScanTest(unittest.TestCase):
     def _touch(self, path):
